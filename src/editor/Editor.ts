@@ -207,7 +207,12 @@ export class Editor {
     this.applyRot(pl, deg); this.commit(); return true;
   }
   /** 속성 패널 등에서 객체 수정 */
-  update(fn: () => void, commit = false) { fn(); this.emit(); if (commit) this.commit(); }
+  update(fn: () => void, commit = false) { fn(); this.emitNow(); if (commit) this.commit(); }
+  /** 입력칸에서 고칠 때는 바로 다시 그림 (다음 프레임으로 미루면 React 가 값을 되돌렸다 바꾸면서 커서가 맨 뒤로 감) */
+  emitNow() {
+    if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; }
+    this.version++; this.listeners.forEach(f => f());
+  }
 
   /* ---------- 히스토리 / 저장 ---------- */
   private snapshot() { return JSON.stringify(this.scene.toJSON()); }
