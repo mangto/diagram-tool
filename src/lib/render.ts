@@ -204,6 +204,14 @@ type Box = { x0: number; y0: number; x1: number; y1: number };
 const boxAt = (p: Pt, w: number, h: number, pad = 1.5): Box => ({ x0: p.x - w / 2 - pad, y0: p.y - h / 2 - pad, x1: p.x + w / 2 + pad, y1: p.y + h / 2 + pad });
 
 interface Obstacles { segs: [Pt, Pt][]; circs: { c: Pt; r: number }[]; dots: Pt[] }
+/** 원둘레가 사각형을 지나가는지 (제곱 거리로 비교) */
+function ringHitsBox(ci: { c: Pt; r: number }, b: Box) {
+  const cx = ci.c.x, cy = ci.c.y, r2 = ci.r * ci.r;
+  const nx = Math.max(b.x0, Math.min(cx, b.x1)) - cx, ny = Math.max(b.y0, Math.min(cy, b.y1)) - cy;
+  if (nx * nx + ny * ny > r2) return false;                       // 원 밖
+  const fx = Math.max(Math.abs(b.x0 - cx), Math.abs(b.x1 - cx)), fy = Math.max(Math.abs(b.y0 - cy), Math.abs(b.y1 - cy));
+  return fx * fx + fy * fy >= r2;                                  // 완전히 원 안이면 아님
+}
 function boxCost(b: Box, ob: Obstacles, others: Box[], V: View): number {
   let c = 0;
   const area = (q: Box) => (q.x1 - q.x0) * (q.y1 - q.y0);
@@ -212,13 +220,12 @@ function boxCost(b: Box, ob: Obstacles, others: Box[], V: View): number {
     if (ox > 0 && oy > 0) c += 40 + 80 * (ox * oy) / Math.max(1, Math.min(area(b), area(q)));
   }
   const R: Rect = { x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1 };
-  for (const [a, e] of ob.segs) if (clip(a, e, 'seg', R)) c += 12;
-  for (const ci of ob.circs) {
-    const nx = Math.max(b.x0, Math.min(ci.c.x, b.x1)), ny = Math.max(b.y0, Math.min(ci.c.y, b.y1));
-    const dmin = Math.hypot(nx - ci.c.x, ny - ci.c.y);
-    const dmax = Math.max(Math.hypot(b.x0 - ci.c.x, b.y0 - ci.c.y), Math.hypot(b.x1 - ci.c.x, b.y0 - ci.c.y), Math.hypot(b.x0 - ci.c.x, b.y1 - ci.c.y), Math.hypot(b.x1 - ci.c.x, b.y1 - ci.c.y));
-    if (dmin <= ci.r && dmax >= ci.r) c += 9;
+  for (const [a, e] of ob.segs) {
+    // 먼저 사각형끼리 안 겹치면 바로 넘김 (대부분 여기서 끝남)
+    if ((a.x < b.x0 && e.x < b.x0) || (a.x > b.x1 && e.x > b.x1) || (a.y < b.y0 && e.y < b.y0) || (a.y > b.y1 && e.y > b.y1)) continue;
+    if (clip(a, e, 'seg', R)) c += 12;
   }
+  for (const ci of ob.circs) if (ringHitsBox(ci, b)) c += 9;
   for (const d of ob.dots) if (d.x > b.x0 - 3 && d.x < b.x1 + 3 && d.y > b.y0 - 3 && d.y < b.y1 + 3) c += 30;
   if (b.x0 < 2 || b.y0 < 2 || b.x1 > V.w - 2 || b.y1 > V.h - 2) c += 15;
   return c;
@@ -229,13 +236,43 @@ function place(reqs: LabReq[], ob: Obstacles, V: View) {
   for (const r of fixed) { r.pos = r.cands[0].p; boxes.set(r, boxAt(r.pos, r.m.w, r.m.h)); }
   const free = reqs.filter(r => !fixed.includes(r)).sort((a, b) => a.order - b.order);
   // 처음엔 하나씩 차례로, 그 다음엔 나머지가 다 놓인 상태에서 한 번 더 다듬음
-  for (let round = 0; round < 3; round++) {
+  // 라벨마다 후보 전체를 감싸는 영역 근처의 장애물만 미리 골라 둠 (큰 그림에서도 빠르게)
+  const hit = (a: Box, b: Box) => a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+  const local = new Map<LabReq, { reg: Box; ob: Obstacles }>();
+  const getLocal = (r: LabReq) => {
+    let L = local.get(r);
+    if (L) return L;
+    const reg = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const cd of r.cands) { const b = boxAt(cd.p, r.m.w, r.m.h, 5); reg.x0 = Math.min(reg.x0, b.x0); reg.y0 = Math.min(reg.y0, b.y0); reg.x1 = Math.max(reg.x1, b.x1); reg.y1 = Math.max(reg.y1, b.y1); }
+    L = {
+      reg,
+      ob: {
+        segs: ob.segs.filter(([a, e]) => !((a.x < reg.x0 && e.x < reg.x0) || (a.x > reg.x1 && e.x > reg.x1) || (a.y < reg.y0 && e.y < reg.y0) || (a.y > reg.y1 && e.y > reg.y1))),
+        circs: ob.circs.filter(c => ringHitsBox(c, reg)),
+        dots: ob.dots.filter(d => d.x >= reg.x0 && d.x <= reg.x1 && d.y >= reg.y0 && d.y <= reg.y1),
+      },
+    };
+    local.set(r, L);
+    return L;
+  };
+  // 원래 자리에 가까운 후보부터 보고, 남은 후보의 기본 점수가 지금 최선보다 크면 멈춤
+  for (const r of free) r.cands.sort((a, b) => a.c - b.c);
+  const rounds = free.length > 120 ? 1 : 3;
+  // 라벨이 수백 개 몰린 경우에도 화면이 버벅이지 않게 계산량 상한 (넘으면 원래 자리)
+  let budget = 20000;
+  for (let round = 0; round < rounds; round++) {
     let changed = false;
     for (const r of free) {
-      const others = [...boxes.entries()].filter(([q]) => q !== r).map(([, b]) => b);
+      if (budget <= 0) { if (!r.pos) { r.pos = r.cands[0].p; boxes.set(r, boxAt(r.pos, r.m.w, r.m.h)); } continue; }
+      if (!local.has(r)) budget -= (ob.segs.length + ob.dots.length) / 20;
+      const L = getLocal(r);
+      budget -= r.cands.length * (1 + (L.ob.segs.length + L.ob.dots.length + L.ob.circs.length * 2 + boxes.size / 4) / 40);
+      const others: Box[] = [];
+      for (const [q, b] of boxes) if (q !== r && hit(L.reg, b)) others.push(b);
       let best = r.cands[0], bc = Infinity;
       for (const cd of r.cands) {
-        const v = cd.c + boxCost(boxAt(cd.p, r.m.w, r.m.h), ob, others, V);
+        if (cd.c >= bc) break;
+        const v = cd.c + boxCost(boxAt(cd.p, r.m.w, r.m.h), L.ob, others, V);
         if (v < bc - 1e-9) { bc = v; best = cd; }
       }
       if (r.pos !== best.p) changed = true;
@@ -251,6 +288,8 @@ export function build(scene: Scene, o: BuildOpts): string {
   const S = (p: Pt): Pt => ({ x: V.ox + p.x * s, y: V.oy - p.y * s });
   const R: Rect = { x0: -V.ox / s - 2, x1: (V.w - V.ox) / s + 2, y0: (V.oy - V.h) / s - 2, y1: V.oy / s + 2 };
   const ex = !!o.exportMode, texAll = !!o.texAll;
+  // 화면 밖 라벨은 계산하지 않음 (보이지도 않음)
+  const inView = (p: Pt) => p.x > -60 && p.y > -60 && p.x < V.w + 60 && p.y < V.h + 60;
   const sel = new Set(o.sel || []);
   let gGrid = '', gFill = '', gHalo = '', gLine = '', gMark = '', gPt = '', gLab = '', gTop = '';
   if (o.grid) gGrid = grid(V);
@@ -294,7 +333,7 @@ export function build(scene: Scene, o: BuildOpts): string {
         }
         const mode = sty.labelMode || 'none';
         const txt = mode === 'auto' ? Exact.fmt(G.dist(g.a, g.b)) : mode === 'text' ? (sty.text || '') : '';
-        if (txt) {
+        if (txt && inView(m)) {
           const M = measure(txt, sty.fs || 16, col, texAll), tw = M.w, th = M.h;
           const frame = { o: m, e, n };
           if (sty.lo && sty.lo.u !== undefined) {
@@ -353,7 +392,7 @@ export function build(scene: Scene, o: BuildOpts): string {
       gMark += `<path d="${path}" fill="none" stroke="${col}" stroke-width="${Math.min(w, 1.3)}"/>`;
       const mode = sty.labelMode || 'auto';
       const txt = mode === 'auto' ? (right ? '' : Exact.degLabel(g.deg)) : mode === 'text' ? (sty.text || '') : '';
-      if (txt) {
+      if (txt && inView(v)) {
         const bis = G.unit(G.add(u, wv)) || G.perp(u), nb = G.perp(bis);
         const M = measure(txt, sty.fs || 15, col, texAll), tw = M.w, th = M.h;
         const frame = { o: v, e: bis, n: nb };
@@ -384,7 +423,7 @@ export function build(scene: Scene, o: BuildOpts): string {
       ob.dots.push(p);
       if (hl) gPt += `<circle cx="${f(p.x)}" cy="${f(p.y)}" r="7.5" fill="${hl}" fill-opacity=".35"/>`;
       gPt += `<circle cx="${f(p.x)}" cy="${f(p.y)}" r="${rad}" fill="${col}"/>`;
-      if (obj.name && sty.showLabel !== false) {
+      if (obj.name && sty.showLabel !== false && inView(p)) {
         const M = measure(obj.name, sty.fs || 17, col, texAll), tw = M.w, th = M.h;
         if (sty.lo && sty.lo.dx !== undefined) {
           reqs.push({ id: obj.id, kind: 'pt', m: M, fixed: true, order: 0, cands: [{ p: { x: p.x + sty.lo.dx, y: p.y + sty.lo.dy! }, c: 0 }] });

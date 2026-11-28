@@ -3,7 +3,7 @@ import * as G from '../lib/geom';
 import * as Exact from '../lib/exact';
 import * as Render from '../lib/render';
 import * as Tex from '../lib/tex';
-import { Scene } from '../lib/scene';
+import { Scene, computeObj } from '../lib/scene';
 import { makeBuilder, type AngSpec } from '../lib/builder';
 import { EXAMPLES } from '../lib/examples';
 import type { CycRow } from '../lib/solver';
@@ -34,6 +34,28 @@ interface RotPlan {
   ons: { o: Obj; t: number }[];
   los: { o: Obj; dx: number; dy: number }[];
 }
+
+/** 순서 상관없이 같은 부모 */
+const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join() === [...b].sort().join();
+/** 부모 순서가 상관없는 종류 */
+const UNORDERED = new Set<ObjType>(['segment', 'line', 'midpoint', 'perpBis', 'circumcenter', 'incenter', 'circum', 'incircle', 'polygon']);
+/** 같은 종류·같은 부모·같은 값이면 같은 작도 */
+function sameDef(o: Obj, type: ObjType, parents: string[], data: ObjData): boolean {
+  if (o.type !== type) return false;
+  const p = o.parents;
+  let ok: boolean;
+  if (type === 'polygon') ok = sameSet(p, parents);
+  else if (UNORDERED.has(type)) ok = sameSet(p, parents);
+  else if (type === 'angle' || type === 'angleBis') ok = p[1] === parents[1] && sameSet(p, parents);
+  else if (type === 'compass') ok = p[2] === parents[2] && sameSet(p.slice(0, 2), parents.slice(0, 2));
+  else ok = p.length === parents.length && p.every((x, i) => x === parents[i]);
+  if (!ok) return false;
+  if (type === 'circleCR') return Math.abs((o.data.r ?? 0) - (data.r ?? 0)) < 1e-9;
+  if (type === 'angleRay') return Math.abs((o.data.deg ?? 0) - (data.deg ?? 0)) < 1e-9;
+  if (type === 'intersect') return (o.data.idx || 0) === (data.idx || 0);
+  return true;
+}
+const POINT_TYPES = new Set<ObjType>(['midpoint', 'foot', 'circumcenter', 'incenter', 'intersect']);
 
 export interface UiHooks {
   ask: (title: string, label: string, def?: string) => Promise<string | null>;
@@ -355,7 +377,13 @@ export class Editor {
         if (d < 11 * this.tol && (!best || d < best.d)) best = { kind: 'inter', o1: near[i].o.id, o2: near[j].o.id, idx, p, d };
       });
     }
-    if (best) return best;
+    if (best) {
+      // 교점에 이미 점이 있으면 (점 판정 범위 밖에서 눌렀어도) 그 점으로
+      const b = best as Extract<Snap, { kind: 'inter' }>;
+      const ex = this.pointAt(b.p);
+      if (ex) return { kind: 'point', id: ex, p: this.P(ex)! };
+      return b;
+    }
     if (near.length && !this.snap) {
       near.sort((a, b) => a.d - b.d);
       const o = near[0].o, t = this.paramOn(o.g!, this.W(sx, sy));
@@ -363,13 +391,29 @@ export class Editor {
     }
     return null;
   }
+  /** 이미 그 자리에 있는 (보이는) 점: 화면에서 px 이내이거나 좌표가 사실상 같으면 */
+  private pointAt(p: Pt, px = 2): string | null {
+    const sp = this.S(p);
+    let best: string | null = null, bd = Infinity;
+    for (const o of this.scene.objs) {
+      const g = o.g; if (!g || g.k !== 'P' || o.style.hidden) continue;
+      const dw = G.dist(g, p), ds = G.dist(this.S(g), sp);
+      if ((dw < 1e-9 || ds < px) && ds < bd) { best = o.id; bd = ds; }
+    }
+    return best;
+  }
   private getOrCreatePoint(sx: number, sy: number): string {
     const sn = this.findSnap(sx, sy), sc = this.scene;
     if (sn?.kind === 'point') return sn.id;
-    if (sn?.kind === 'inter') return sc.add({ type: 'intersect', parents: [sn.o1, sn.o2], data: { idx: sn.idx }, name: sc.nextName() });
-    if (sn?.kind === 'on') return sc.add({ type: 'pointOn', parents: [sn.id], data: { t: sn.t }, name: sc.nextName() });
+    if (sn?.kind === 'inter') {
+      // 교점 자리에 이미 점이 있으면 (클릭이 점 판정 범위 밖이어도) 그 점을 씀
+      const same = sc.objs.find(o => o.type === 'intersect' && !o.style.hidden && (o.data.idx || 0) === sn.idx && sameSet(o.parents, [sn.o1, sn.o2]));
+      if (same) return same.id;
+      return this.pointAt(sn.p) ?? sc.add({ type: 'intersect', parents: [sn.o1, sn.o2], data: { idx: sn.idx }, name: sc.nextName() });
+    }
+    if (sn?.kind === 'on') return this.pointAt(sn.p) ?? sc.add({ type: 'pointOn', parents: [sn.id], data: { t: sn.t }, name: sc.nextName() });
     const w = this.snapW(this.W(sx, sy));
-    return sc.add({ type: 'point', data: { x: w.x, y: w.y }, name: sc.nextName() });
+    return this.pointAt(w) ?? sc.add({ type: 'point', data: { x: w.x, y: w.y }, name: sc.nextName() });
   }
   private currentNeed(): Need | null {
     if (this.tool === 'point' || this.tool === 'polygon') return 'P';
@@ -385,8 +429,8 @@ export class Editor {
       const sn = this.findSnap(sx, sy);
       if (sn) { if (sn.kind === 'point') hov = sn.id; else { this.ghost = sn.p; if (sn.kind === 'on') hov = sn.id; } this.ghostPt = sn.p; }
       else { this.ghostPt = this.snapW(this.W(sx, sy)); if (this.snap) this.ghost = this.ghostPt; }
-      if ((this.tool === 'midpoint' || this.tool === 'perpBis') && !this.pending.length && !sn) {
-        const h = this.hitTest(sx, sy, { kinds: ['L'] }); if (h && h.o.type === 'segment') hov = h.o.id;
+      if ((this.tool === 'midpoint' || this.tool === 'perpBis') && !this.pending.length && (!sn || sn.kind === 'on')) {
+        const h = this.hitTest(sx, sy, { kinds: ['L'] }); if (h && h.o.type === 'segment') { hov = h.o.id; this.ghost = null; }
       }
     } else if (need) {
       const h = this.hitTest(sx, sy, { kinds: this.needKinds(need) }); hov = h ? h.o.id : null;
@@ -399,51 +443,71 @@ export class Editor {
 
   /* ---------- 객체 생성 ---------- */
   private add(type: ObjType, parents: string[], data: ObjData = {}, style: Style = {}, name?: string) { return this.scene.add({ type, parents, data, style, name }); }
+  /** 이번 작도에서 새로 만든 개수 (0이면 "이미 있음" 안내) */
+  private made = 0;
+  /** 같은 작도가 이미 있으면 그것을 쓰고, 점이면 같은 자리의 점도 다시 씀 */
+  private addOnce(type: ObjType, parents: string[], data: ObjData = {}, style: Style = {}, name?: string): string {
+    const same = this.scene.objs.find(o => sameDef(o, type, parents, data));
+    if (same) {
+      if (same.style.hidden) { same.style.hidden = false; this.made++; }
+      return same.id;
+    }
+    if (POINT_TYPES.has(type)) {
+      const tmp = computeObj({ id: '_', type, parents, data, style: {} }, this.scene.map);
+      if (tmp && tmp.k === 'P') { const ex = this.pointAt(tmp, 0.5); if (ex) return ex; }
+    }
+    this.made++;
+    return this.add(type, parents, data, style, name === '' ? this.scene.nextName() : name);
+  }
   private async finishTool(t: string, ids: string[]) {
     const sc = this.scene, ui = this.ui;
+    this.made = 0;
+    let last: string | null = null;
     switch (t) {
-      case 'segment': case 'line': case 'ray': this.add(t, ids); break;
-      case 'circleCP': this.add('circleCP', ids); break;
+      case 'segment': case 'line': case 'ray': last = this.addOnce(t, ids); break;
+      case 'circleCP': last = this.addOnce('circleCP', ids); break;
       case 'circleCR': {
         const v = await ui.ask('반지름 원', '반지름 (예: 3, 2√3, √7, 7/2, \\frac{7}{2})', '');
         const r = Exact.parse(v); if (!(r > 0)) { if (v !== null) ui.toast('반지름을 확인하세요'); return; }
-        this.add('circleCR', ids, { r, expr: v! }); break;
+        last = this.addOnce('circleCR', ids, { r, expr: v! }); break;
       }
-      case 'compass': this.add('compass', ids); break;
-      case 'circum': this.add('circum', ids); this.add('circumcenter', ids, {}, {}, sc.nextName('O')); break;
-      case 'incircle': this.add('incircle', ids); this.add('incenter', ids, {}, {}, sc.nextName('I')); break;
-      case 'midpoint': this.add('midpoint', ids, {}, {}, sc.nextName('M')); break;
-      case 'perp': this.add('perp', ids); break;
-      case 'parallel': this.add('parallel', ids); break;
-      case 'perpBis': this.add('perpBis', ids); break;
-      case 'angleBis': this.add('angleBis', ids); break;
+      case 'compass': last = this.addOnce('compass', ids); break;
+      case 'circum': last = this.addOnce('circum', ids); this.addOnce('circumcenter', ids, {}, {}, sc.nextName('O')); break;
+      case 'incircle': last = this.addOnce('incircle', ids); this.addOnce('incenter', ids, {}, {}, sc.nextName('I')); break;
+      case 'midpoint': last = this.addOnce('midpoint', ids, {}, {}, sc.nextName('M')); break;
+      case 'perp': last = this.addOnce('perp', ids); break;
+      case 'parallel': last = this.addOnce('parallel', ids); break;
+      case 'perpBis': last = this.addOnce('perpBis', ids); break;
+      case 'angleBis': last = this.addOnce('angleBis', ids); break;
       case 'foot': {
         const [p, l] = ids;
-        const h = this.add('foot', [p, l], {}, {}, sc.nextName('H'));
-        this.add('segment', [p, h], {}, { dash: true });
+        const lg = sc.get(l)?.g, pg = this.P(p);
+        if (lg?.k === 'L' && pg && G.distToKind(pg, lg.a, lg.b, 'line') < 1e-9) { ui.toast('점이 이미 그 직선 위에 있습니다'); return; }
+        const h = this.addOnce('foot', [p, l], {}, {}, sc.nextName('H'));
+        last = h;
+        this.addOnce('segment', [p, h], {}, { dash: true });
         const hg = this.P(h);
         const ref = sc.get(l)!.parents.find(id => { const g = this.P(id); return g && hg && G.dist(g, hg) > 1e-9; });
-        if (ref) this.add('angle', [p, h, ref], {}, { labelMode: 'none' });
+        if (ref && !sc.objs.some(o => o.type === 'angle' && o.parents[1] === h && o.parents.includes(p))) this.addOnce('angle', [p, h, ref], {}, { labelMode: 'none' });
         break;
       }
       case 'angleRay': {
         const v = await ui.ask('각 작도', '기준 방향에서 회전할 각도 (°, 반시계 방향 +, 예: 120, -45)', '');
         const d = Exact.parse(v); if (!isFinite(d)) { if (v !== null) ui.toast('각도를 확인하세요'); return; }
-        this.add('angleRay', ids, { deg: d }); break;
+        last = this.addOnce('angleRay', ids, { deg: d }); break;
       }
       case 'intersect': {
         const [a, b] = ids, pts = G.intersect(sc.get(a)!.g, sc.get(b)!.g);
-        let n = 0;
+        if (!pts.length) { ui.toast('교점이 없습니다'); return; }
         pts.forEach((p, idx) => {
-          if (sc.objs.some(o => o.g && o.g.k === 'P' && G.dist(o.g, p) < 1e-9)) return;
           if (idx === 1 && G.dist(pts[0], p) < 1e-9) return;
-          this.add('intersect', [a, b], { idx }, {}, sc.nextName()); n++;
+          last = this.addOnce('intersect', [a, b], { idx }, {}, '');
         });
-        if (!n) ui.toast(pts.length ? '이미 점이 있습니다' : '교점이 없습니다');
         break;
       }
-      case 'angleMark': this.add('angle', ids, {}, { labelMode: 'auto' }); break;
+      case 'angleMark': last = this.addOnce('angle', ids, {}, { labelMode: 'auto' }); break;
     }
+    if (!this.made) { ui.toast('이미 같은 것이 있습니다'); if (last) this.selected = last; this.emit(); return; }
     this.commit();
   }
   private makePolygon(ids: string[]) {
@@ -451,7 +515,7 @@ export class Editor {
       const a = ids[i], b = ids[(i + 1) % ids.length];
       if (!this.scene.objs.some(o => o.type === 'segment' && ((o.parents[0] === a && o.parents[1] === b) || (o.parents[0] === b && o.parents[1] === a)))) this.add('segment', [a, b]);
     }
-    this.add('polygon', ids, {}, { fill: '#000', fo: 0.1 });
+    this.addOnce('polygon', ids, {}, { fill: '#000', fo: 0.1 });
   }
   private async toolClick(sx: number, sy: number) {
     const t = this.tool, def = TOOL[t];
@@ -473,7 +537,7 @@ export class Editor {
     const steps = def.steps!, need = steps[this.pending.length];
     let id: string;
     if (need === 'P') {
-      if (!this.pending.length && (t === 'midpoint' || t === 'perpBis') && !this.findSnap(sx, sy)) {
+      if (!this.pending.length && (t === 'midpoint' || t === 'perpBis') && (() => { const sn = this.findSnap(sx, sy); return !sn || sn.kind === 'on'; })()) {
         const h = this.hitTest(sx, sy, { kinds: ['L'] });
         if (h && h.o.type === 'segment') { await this.finishTool(t, h.o.parents.slice()); return; }
       }
