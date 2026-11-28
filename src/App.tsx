@@ -22,6 +22,11 @@ function TopBar({ side, toggleSide }: { side: boolean; toggleSide: () => void })
   const toast = ed.ui.toast;
   const [menu, setMenu] = useState(false);
   const png = async () => { const b = await ed.pngBlob(); if (!b) toast('그릴 것이 없습니다'); return b; };
+  const copyImg = async () => {
+    try { const b = await png(); if (!b) return; await navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]); toast('이미지를 복사했습니다 — 한글/워드에 Ctrl+V'); }
+    catch { toast('이 브라우저에서는 복사가 막혀 있습니다. PNG 저장을 사용하세요.'); }
+  };
+  const savePng = async () => { const b = await png(); if (b) download('도형.png', b); };
   return (
     <header className="topbar">
       <button className={'icon-btn ham' + (side ? ' on' : '')} title={side ? '옆 패널 숨기기' : '옆 패널 보이기'} aria-label="옆 패널 열고 닫기" onClick={toggleSide}>
@@ -34,10 +39,14 @@ function TopBar({ side, toggleSide }: { side: boolean; toggleSide: () => void })
         <span className="sep" />
         <button className="icon-btn" title="되돌리기 (Ctrl+Z)" onClick={() => ed.undo()}>↶</button>
         <button className="icon-btn" title="다시 실행 (Ctrl+Y)" onClick={() => ed.redo()}>↷</button>
+        <span className="sep desk" />
+        <button className="desk" title="그림 전체가 보이게" onClick={() => ed.fit()}>화면 맞춤</button>
+        <button className="desk" title="PNG 이미지를 클립보드로 (한글에 바로 붙여넣기)" onClick={copyImg}>이미지 복사</button>
+        <button className="desk" title="PNG 파일로 저장" onClick={savePng}>PNG</button>
         <button className="icon-btn more-btn" title="더보기" onClick={() => setMenu(!menu)}>⋯</button>
         {menu && <div className="menu-backdrop" onClick={() => setMenu(false)} />}
         <div className={'top-extra' + (menu ? ' open' : '')} onClick={() => setMenu(false)}>
-        <button title="그림 전체가 보이게" onClick={() => ed.fit()}>화면 맞춤</button>
+        <button className="mob" title="그림 전체가 보이게" onClick={() => ed.fit()}>화면 맞춤</button>
         <button title="각도를 입력해서 그림 전체(또는 선택한 것)를 회전" onClick={async () => {
           const v = await ed.ui.ask('회전', '회전할 각도 (°, 반시계 방향 +, 예: 30, -45, 90)', '15');
           if (v === null) return;
@@ -49,15 +58,12 @@ function TopBar({ side, toggleSide }: { side: boolean; toggleSide: () => void })
         </label>
         <button onClick={() => { ed.clearAll(); toast('새 그림 (Ctrl+Z 로 되돌리기)'); }}>새 그림</button>
         <span className="sep" />
-        <button title="PNG 이미지를 클립보드로 (한글에 바로 붙여넣기)" onClick={async () => {
-          try { const b = await png(); if (!b) return; await navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]); toast('이미지를 복사했습니다 — 한글/워드에 Ctrl+V'); }
-          catch { toast('이 브라우저에서는 복사가 막혀 있습니다. PNG 저장을 사용하세요.'); }
-        }}>이미지 복사</button>
-        <button onClick={async () => { const b = await png(); if (b) download('도형.png', b); }}>PNG</button>
-        <button onClick={async () => { const ex = await ed.exportSVG(); if (!ex) return toast('그릴 것이 없습니다'); download('도형.svg', new Blob([ex.svg], { type: 'image/svg+xml' })); }}>SVG</button>
+        <button className="mob" onClick={copyImg}>이미지 복사</button>
+        <button className="mob" onClick={savePng}>PNG 저장</button>
+        <button onClick={async () => { const ex = await ed.exportSVG(); if (!ex) return toast('그릴 것이 없습니다'); download('도형.svg', new Blob([ex.svg], { type: 'image/svg+xml' })); }}>SVG 저장</button>
         <span className="sep" />
-        <button title="작업 파일(.json) 저장" onClick={() => download('도형.json', new Blob([ed.saveJSON()], { type: 'application/json' }))}>저장</button>
-        <button title="작업 파일 열기" onClick={() => fileRef.current?.click()}>열기</button>
+        <button title="작업 파일(.json) 저장" onClick={() => download('도형.json', new Blob([ed.saveJSON()], { type: 'application/json' }))}>작업 파일 저장</button>
+        <button title="작업 파일 열기" onClick={() => fileRef.current?.click()}>작업 파일 열기</button>
         <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={async e => {
           const f = e.target.files?.[0]; if (!f) return;
           try { ed.loadJSON(JSON.parse(await f.text())); toast('불러왔습니다'); } catch { toast('파일을 읽을 수 없습니다'); }

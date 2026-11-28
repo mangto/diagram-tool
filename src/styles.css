@@ -177,9 +177,21 @@ table.mt td.dec { color: var(--muted); text-align: right; font-size: 12px; }
 
 /* ---------- 공통 보정 ---------- */
 body { height: 100vh; height: 100dvh; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
-.switch .short, .more-btn, .mnav, .sheet-handle, .menu-backdrop { display: none; }
-.top-extra { display: contents; }
-.top-actions { position: relative; }
+.switch .short, .mnav, .sheet-handle, .mob { display: none; }
+/* 위쪽 막대: 자주 쓰는 것만 밖에, 나머지는 ⋯ 메뉴 (줄바꿈 없음) */
+.top-actions { position: relative; flex-wrap: nowrap; white-space: nowrap; }
+.top-extra { display: none; }
+.top-extra.open {
+  display: flex; flex-direction: column; position: absolute; top: 40px; right: 0; z-index: 45;
+  background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 6px; min-width: 180px;
+  box-shadow: 0 10px 30px rgba(20, 30, 60, .18);
+}
+.top-extra.open button { border: none; text-align: left; padding: 8px 12px; background: none; }
+.top-extra.open button:hover { background: #f1f4f9; }
+.top-extra.open .sep { width: auto; height: 1px; margin: 4px 6px; background: var(--line); }
+.top-extra.open .menu-ck { padding: 8px 12px; }
+.menu-backdrop { position: fixed; inset: 0; z-index: 44; }
+@media (max-width: 1180px) { .brand small { display: none; } }
 /* 햄버거: 옆 패널 숨기기 */
 .topbar { justify-content: flex-start; }
 .topbar .brand { margin-right: auto; }
@@ -205,19 +217,13 @@ body { height: 100vh; height: 100dvh; touch-action: manipulation; -webkit-tap-hi
   .switch .long { display: none; }
   .switch .short { display: inline; }
   .icon-btn { width: 36px; height: 34px; padding: 0; font-size: 17px; }
-  .more-btn { display: inline-block; }
-  .top-extra { display: none; }
-  .top-extra.open {
-    display: flex; flex-direction: column; position: absolute; top: 40px; right: 0; z-index: 45;
-    background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 6px; min-width: 170px;
-    box-shadow: 0 10px 30px rgba(20, 30, 60, .18);
-  }
-  .top-extra.open button { border: none; text-align: left; padding: 10px 12px; font-size: 15px; }
+  .desk { display: none; }
+  .mob { display: inline-block; }
+  .top-extra.open button { padding: 10px 12px; font-size: 15px; }
   .top-extra.open .sep { display: none; }
   .top-extra.open .menu-ck { padding: 10px 12px; font-size: 15px; }
   .ham { display: none; }
   .main.side-off .sidebar { display: flex; }
-  .menu-backdrop { display: block; position: fixed; inset: 0; z-index: 44; }
 
   .main { flex-direction: column; }
   .workspace { order: 1; flex: 1; min-height: 0; }
