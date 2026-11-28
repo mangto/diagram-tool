@@ -161,20 +161,24 @@ export class Editor {
     V.s = Math.max(4, Math.min(400, s));
     V.ox = V.w / 2 - (bb.x0 + bb.x1) / 2 * V.s;
     V.oy = (V.h - 30) / 2 + (bb.y0 + bb.y1) / 2 * V.s;
+    this.autoFit = true;
     this.persist(); this.emit();
   }
+  /** 사용자가 화면을 직접 옮기기 전까지는 크기가 바뀌면 다시 맞춤 */
+  private autoFit = false;
   private sized = false;
-  /** 캔버스 크기 변경: 처음 한 번은 그림에 맞추고, 이후엔 화면 가운데를 유지 */
+  /** 캔버스 크기 변경: 처음·자동 맞춤 중이면 그림에 맞추고, 아니면 화면 가운데를 유지 */
   resize(w: number, h: number) {
     if (w < 10 || h < 10) return;
     const V = this.V;
-    if (!this.sized) { this.sized = true; V.w = w; V.h = h; this.fit(); return; }
+    if (!this.sized || this.autoFit) { this.sized = true; V.w = w; V.h = h; this.fit(); return; }
     V.ox += (w - V.w) / 2; V.oy += (h - V.h) / 2; V.w = w; V.h = h;
     this.emit();
   }
   /** 두 손가락: c0 아래 있던 점을 c1 로 옮기며 k 배 확대 */
   pinch(c0: Pt, c1: Pt, k: number) {
     const w = this.W(c0.x, c0.y), V = this.V;
+    this.autoFit = false;
     V.s = Math.max(2, Math.min(3000, V.s * k));
     V.ox = c1.x - w.x * V.s; V.oy = c1.y + w.y * V.s;
     this.emit();
@@ -419,7 +423,7 @@ export class Editor {
       if (!this.down.moved && Math.hypot(sx - this.down.sx, sy - this.down.sy) > 3 * this.tol) this.down.moved = true;
       if (!this.down.moved) return;
       const w = this.W(sx, sy);
-      if (d.kind === 'pan') { this.V.ox = d.ox + sx - d.sx; this.V.oy = d.oy + sy - d.sy; }
+      if (d.kind === 'pan') { this.autoFit = false; this.V.ox = d.ox + sx - d.sx; this.V.oy = d.oy + sy - d.sy; }
       else if (d.kind === 'point') {
         const o = d.o;
         if (o.type === 'point') { const p = this.snapW(w); o.data.x = p.x; o.data.y = p.y; delete o.data.xe; delete o.data.ye; }
@@ -453,6 +457,7 @@ export class Editor {
   pointerLeave() { if (!this.drag) { this.mouse = null; this.ghost = null; this.hover = null; this.emit(); } }
   wheel(sx: number, sy: number, deltaY: number) {
     const w = this.W(sx, sy), V = this.V;
+    this.autoFit = false;
     V.s = Math.max(2, Math.min(3000, V.s * Math.exp(-deltaY * 0.0015)));
     V.ox = sx - w.x * V.s; V.oy = sy + w.y * V.s;
     this.persist(); this.emit();

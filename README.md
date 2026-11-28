@@ -3,6 +3,8 @@
 평가원 사인·코사인법칙 문제용 "특수한 상황"(특수각 + 깔끔한 길이)을 찾고, 정확한 그림을 그리는 도구입니다.
 React + Vite + TypeScript.
 
+**사용하기: https://mangto.github.io/diagram-tool/** (휴대폰에서도 동작, 홈 화면에 추가 가능)
+
 ## 실행
 
 ```
