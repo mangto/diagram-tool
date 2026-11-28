@@ -1,0 +1,10 @@
+{
+  "name": "도형 설계 도구",
+  "short_name": "도형 설계",
+  "description": "사인·코사인법칙 특수 상황 생성과 작도",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}
