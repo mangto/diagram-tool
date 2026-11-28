@@ -2,8 +2,10 @@ export type Need = 'P' | 'L' | 'C' | 'O';
 export interface ToolDef { g: string; id: string; name: string; steps: Need[] | null; hints: string[]; icon: string }
 
 export const TOOLS: ToolDef[] = [
-  { g: '기본', id: 'move', name: '선택', steps: null, hints: ['점·라벨 드래그: 이동 · 클릭: 선택 · 빈 곳 드래그: 화면 이동 · 휠: 확대/축소 · 더블클릭: 이름 바꾸기'],
+  { g: '기본', id: 'move', name: '선택', steps: null, hints: ['끌기: 점·라벨 이동 · 빈 곳 끌기: 여러 개 선택 (Shift+클릭: 추가) · 오른쪽/가운데 버튼 끌기: 화면 이동 · 휠: 확대'],
     icon: '<path d="M6 3l12 8.5-5.5 1.2L9.8 18z" fill="currentColor" stroke="none"/>' },
+  { g: '기본', id: 'rotate', name: '회전', steps: null, hints: ['끌어서 그림 전체(선택한 것이 있으면 선택한 것만) 회전 · 15° 단위에 달라붙음'],
+    icon: '<path d="M19 12a7 7 0 1 1-2.05-4.95"/><path d="M19.5 3.5v4.2h-4.2"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>' },
   { g: '기본', id: 'point', name: '점', steps: null, hints: ['클릭해서 점 찍기 (선·원 위, 교점에 자동으로 붙음)'],
     icon: '<circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3" stroke-width="1.3"/>' },
   { g: '기본', id: 'segment', name: '선분', steps: ['P', 'P'], hints: ['첫 점', '끝 점'],

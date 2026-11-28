@@ -61,7 +61,7 @@ export function Board() {
     ptrs.current.set(e.pointerId, { x, y });
     if (ptrs.current.size === 2) { ed.cancelDrag(); pinch.current = pinchState(); return; }
     if (ptrs.current.size > 2) return;
-    ed.pointerDown(x, y, e.button, e.pointerType === 'touch' || e.pointerType === 'pen');
+    ed.pointerDown(x, y, e.button, e.pointerType === 'touch' || e.pointerType === 'pen', e.shiftKey || e.ctrlKey || e.metaKey);
   };
   const onMove = (e: React.PointerEvent) => {
     const [x, y] = loc(e);

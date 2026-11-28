@@ -2,6 +2,7 @@
 import * as G from '../lib/geom';
 import * as Exact from '../lib/exact';
 import * as Render from '../lib/render';
+import * as Tex from '../lib/tex';
 import { Scene } from '../lib/scene';
 import { makeBuilder, type AngSpec } from '../lib/builder';
 import { EXAMPLES } from '../lib/examples';
@@ -22,7 +23,17 @@ type Drag =
   | { kind: 'point'; o: Obj }
   | { kind: 'text'; o: Obj; w0: Pt; x0: number; y0: number }
   | { kind: 'translate'; pts: { o: Obj; x: number; y: number }[]; w0: Pt }
-  | { kind: 'label'; o: Obj; L: Render.LabelBox; gx: number; gy: number };
+  | { kind: 'label'; o: Obj; L: Render.LabelBox; gx: number; gy: number }
+  | { kind: 'marquee'; sx: number; sy: number; x: number; y: number; base: string[] }
+  | { kind: 'rotate'; plan: RotPlan; a0: number };
+
+/** 회전할 대상과 원래 상태 (끄는 동안 매번 원래 상태에서 다시 계산) */
+interface RotPlan {
+  c: Pt;
+  pts: { o: Obj; x: number; y: number }[];
+  ons: { o: Obj; t: number }[];
+  los: { o: Obj; dx: number; dy: number }[];
+}
 
 export interface UiHooks {
   ask: (title: string, label: string, def?: string) => Promise<string | null>;
@@ -38,7 +49,15 @@ export class Editor {
   pending: string[] = [];
   mouse: Pt | null = null;
   hover: string | null = null;
-  selected: string | null = null;
+  /** 선택된 객체들 (여러 개 가능) */
+  sel: string[] = [];
+  /** 하나만 선택됐을 때 그 객체 (속성 패널용) */
+  get selected(): string | null { return this.sel.length === 1 ? this.sel[0] : null; }
+  set selected(id: string | null) { this.sel = id ? [id] : []; }
+  /** 모든 라벨을 LaTeX 글꼴로 */
+  texAll = false;
+  /** 회전 도구로 끄는 중일 때 각도 */
+  rotDeg: number | null = null;
   ghost: Pt | null = null;
   ghostPt: Pt | null = null;
   cursor = 'default';
@@ -47,6 +66,7 @@ export class Editor {
   private hist: string[] = [];
   private fut: string[] = [];
   ui: UiHooks = { ask: async () => null, toast: () => {} };
+  constructor() { Tex.onTexReady(() => this.emit()); }
 
   /* ---------- React 연결 ---------- */
   version = 0;
@@ -65,13 +85,21 @@ export class Editor {
 
   markup() {
     this.scene.compute();
-    return Render.build(this.scene, { view: this.V, grid: this.grid, selected: this.selected, hover: this.hover, pending: this.pending, preview: this.previewItems(), ghost: this.ghost });
+    const d = this.drag;
+    const marquee = d?.kind === 'marquee' && this.down?.moved ? { x0: d.sx, y0: d.sy, x1: d.x, y1: d.y } : null;
+    const pivot = this.tool === 'rotate' ? (d?.kind === 'rotate' ? d.plan.c : this.rotPlan()?.c ?? null) : null;
+    return Render.build(this.scene, { view: this.V, grid: this.grid, texAll: this.texAll, sel: this.sel, hover: this.hover, pending: this.pending, preview: this.previewItems(), ghost: this.ghost, marquee, pivot });
   }
 
   statusHint() {
     const t = TOOL[this.tool];
     let hint = t.steps ? (t.hints[Math.min(this.pending.length, t.hints.length - 1)] || '') : t.hints[0];
-    if (this.tool === 'move' && (this.tol > 1 || COARSE)) hint = '점·라벨 끌기: 이동 · 탭: 선택 · 두 손가락: 확대/이동';
+    if (this.tool === 'move' && (this.tol > 1 || COARSE)) hint = '점·라벨 끌기: 이동 · 빈 곳 끌기: 여러 개 선택 · 두 손가락: 확대/이동';
+    if (this.tool === 'move' && this.sel.length > 1) hint = `${this.sel.length}개 선택됨 · 끌면 함께 이동 · Delete: 모두 지우기 · Esc: 선택 해제`;
+    if (this.tool === 'rotate') {
+      if (this.rotDeg !== null) hint = `회전 ${Exact.dec(this.rotDeg, 1)}°`;
+      else if (this.sel.length) hint = `선택한 ${this.sel.length}개만 회전 · 끌어서 돌리기 (15° 단위에 달라붙음)`;
+    }
     if (t.steps && t.steps.length > 1) hint += ` (${this.pending.length + 1}/${t.steps.length})`;
     if (this.tool === 'polygon' && this.pending.length) hint += ` (${this.pending.length}개 선택됨)`;
     if (this.pending.length) hint += ' · Esc/우클릭: 취소';
@@ -104,10 +132,80 @@ export class Editor {
   /* ---------- 도구 / 선택 ---------- */
   setTool(id: string) {
     this.tool = id; this.pending = []; this.ghost = null; this.ghostPt = null;
-    this.cursor = id === 'move' ? 'default' : 'crosshair';
+    this.cursor = id === 'move' ? 'default' : id === 'rotate' ? 'grab' : 'crosshair';
     this.emit();
   }
   select(id: string | null) { this.selected = id; this.emit(); }
+  selectMany(ids: string[]) { this.sel = [...new Set(ids)]; this.emit(); }
+  selectAll() { this.sel = this.scene.objs.filter(o => o.g && !o.style.hidden).map(o => o.id); this.emit(); }
+  /** 끌기 사각형 안에 완전히 들어간 객체 */
+  private inRect(x0: number, y0: number, x1: number, y1: number): string[] {
+    const [ax, bx] = [Math.min(x0, x1), Math.max(x0, x1)], [ay, by] = [Math.min(y0, y1), Math.max(y0, y1)];
+    const In = (p: Pt) => { const q = this.S(p); return q.x >= ax && q.x <= bx && q.y >= ay && q.y <= by; };
+    const out: string[] = [];
+    for (const o of this.scene.objs) {
+      const g = o.g; if (!g || o.style.hidden) continue;
+      let ok = false;
+      if (g.k === 'P' || g.k === 'T') ok = In(g);
+      else if (g.k === 'L') ok = In(g.a) && In(g.b);
+      else if (g.k === 'C') ok = In({ x: g.c.x - g.r, y: g.c.y - g.r }) && In({ x: g.c.x + g.r, y: g.c.y + g.r });
+      else if (g.k === 'A') ok = In(g.v);
+      else if (g.k === 'G') ok = g.pts.every(In);
+      if (ok) out.push(o.id);
+    }
+    return out;
+  }
+  setTexAll(v: boolean) { this.texAll = v; if (v) void Tex.loadTex(); this.persist(); this.emit(); }
+
+  /* ---------- 회전 ---------- */
+  /** 선택한 것이 있으면 그것만, 없으면 그림 전체 */
+  private rotPlan(): RotPlan | null {
+    const sc = this.scene;
+    const sel = this.sel.filter(id => sc.get(id));
+    let F: Obj[];
+    if (sel.length) {
+      const m = new Map<string, Obj>();
+      for (const id of sel) { for (const p of sc.freeAncestors(id)) m.set(p.id, p); const o = sc.get(id)!; if (o.type === 'text') m.set(o.id, o); }
+      F = [...m.values()];
+    } else F = sc.objs.filter(o => o.type === 'point' || o.type === 'text');
+    if (!F.length) return null;
+    const Fid = new Set(F.map(o => o.id));
+    let c: Pt;
+    const bb = sel.length ? null : Render.bbox(sc);
+    if (bb) c = { x: (bb.x0 + bb.x1) / 2, y: (bb.y0 + bb.y1) / 2 };
+    else {
+      const xs = F.map(o => o.data.x!), ys = F.map(o => o.data.y!);
+      c = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
+    }
+    const dep = new Set<string>();
+    for (const o of F) for (const d of sc.dependents(o.id)) dep.add(d);
+    const ons = sc.objs.filter(o => {
+      if (o.type !== 'pointOn' || sc.get(o.parents[0])?.g?.k !== 'C') return false;
+      const fa = sc.freeAncestors(o.parents[0]);
+      return fa.length > 0 && fa.every(p => Fid.has(p.id));
+    }).map(o => ({ o, t: o.data.t! }));
+    const los = sc.objs.filter(o => dep.has(o.id) && o.g?.k === 'P' && o.style.lo?.dx !== undefined)
+      .map(o => ({ o, dx: o.style.lo!.dx!, dy: o.style.lo!.dy! }));
+    return { c, pts: F.map(o => ({ o, x: o.data.x!, y: o.data.y! })), ons, los };
+  }
+  private applyRot(pl: RotPlan, deg: number) {
+    const th = deg * Math.PI / 180, cs = Math.cos(th), sn = Math.sin(th);
+    const cl = (v: number) => (Math.abs(v - Math.round(v)) < 1e-9 ? Math.round(v) : v);
+    for (const p of pl.pts) {
+      const dx = p.x - pl.c.x, dy = p.y - pl.c.y;
+      p.o.data.x = cl(pl.c.x + dx * cs - dy * sn); p.o.data.y = cl(pl.c.y + dx * sn + dy * cs);
+      delete p.o.data.xe; delete p.o.data.ye;
+    }
+    for (const q of pl.ons) q.o.data.t = q.t + th;
+    // 화면 좌표는 y 가 아래로 향하므로 반대로 회전
+    for (const l of pl.los) l.o.style.lo = { dx: l.dx * cs + l.dy * sn, dy: -l.dx * sn + l.dy * cs };
+  }
+  /** 각도를 입력해서 회전 (반시계 +) */
+  rotateBy(deg: number) {
+    this.scene.compute();
+    const pl = this.rotPlan(); if (!pl || !isFinite(deg)) return false;
+    this.applyRot(pl, deg); this.commit(); return true;
+  }
   /** 속성 패널 등에서 객체 수정 */
   update(fn: () => void, commit = false) { fn(); this.emit(); if (commit) this.commit(); }
 
@@ -122,7 +220,7 @@ export class Editor {
   persist() {
     clearTimeout(this.persistT);
     this.persistT = window.setTimeout(() => {
-      try { localStorage.setItem(LS_KEY, JSON.stringify({ scene: this.scene.toJSON(), view: { s: this.V.s, ox: this.V.ox, oy: this.V.oy }, grid: this.grid, snap: this.snap })); } catch { /* 저장 불가 */ }
+      try { localStorage.setItem(LS_KEY, JSON.stringify({ scene: this.scene.toJSON(), view: { s: this.V.s, ox: this.V.ox, oy: this.V.oy }, grid: this.grid, snap: this.snap, texAll: this.texAll })); } catch { /* 저장 불가 */ }
     }, 200);
   }
   restore(): boolean {
@@ -131,7 +229,8 @@ export class Editor {
       if (saved?.scene?.objs?.length) {
         this.scene.load(saved.scene);
         if (saved.view) Object.assign(this.V, saved.view);
-        this.grid = !!saved.grid; this.snap = !!saved.snap;
+        this.grid = !!saved.grid; this.snap = !!saved.snap; this.texAll = !!saved.texAll;
+        if (this.texAll || this.scene.objs.some(o => [o.name, o.style.text, o.data.text].some(t => t && Tex.hasTex(t)))) void Tex.loadTex();
         this.commit();
         return true;
       }
@@ -140,10 +239,10 @@ export class Editor {
   }
   undo() { if (this.hist.length < 2) return; this.fut.push(this.hist.pop()!); this.scene.load(JSON.parse(this.hist[this.hist.length - 1])); this.afterRestore(); }
   redo() { if (!this.fut.length) return; const s = this.fut.pop()!; this.hist.push(s); this.scene.load(JSON.parse(s)); this.afterRestore(); }
-  private afterRestore() { if (this.selected && !this.scene.get(this.selected)) this.selected = null; this.pending = []; this.persist(); this.emit(); }
+  private afterRestore() { this.sel = this.sel.filter(id => this.scene.get(id)); this.pending = []; this.persist(); this.emit(); }
   setGrid(v: boolean) { this.grid = v; this.persist(); this.emit(); }
   setSnap(v: boolean) { this.snap = v; this.persist(); this.emit(); }
-  clearAll() { this.scene.clear(); this.selected = null; this.pending = []; this.V.s = 48; this.V.ox = this.V.w / 2; this.V.oy = this.V.h / 2; this.commit(); }
+  clearAll() { this.scene.clear(); this.sel = []; this.pending = []; this.V.s = 48; this.V.ox = this.V.w / 2; this.V.oy = this.V.h / 2; this.commit(); }
 
   /* ---------- 좌표 / 맞춤 ---------- */
   snapW(w: Pt): Pt {
@@ -186,7 +285,8 @@ export class Editor {
   /** 진행 중인 드래그 정리 (두 번째 손가락이 닿을 때) */
   cancelDrag() {
     const d = this.drag;
-    if (d && d.kind !== 'pan' && this.down?.moved) this.commit();
+    if (d?.kind === 'rotate') this.rotDeg = null;
+    if (d && d.kind !== 'pan' && d.kind !== 'marquee' && this.down?.moved) this.commit();
     this.drag = null; this.down = null; this.persist();
   }
   /** 터치는 손가락이 굵어서 판정 범위를 넓힘 */
@@ -300,7 +400,7 @@ export class Editor {
       case 'segment': case 'line': case 'ray': this.add(t, ids); break;
       case 'circleCP': this.add('circleCP', ids); break;
       case 'circleCR': {
-        const v = await ui.ask('반지름 원', '반지름 (예: 3, 2√3, √7, 7/2)', '');
+        const v = await ui.ask('반지름 원', '반지름 (예: 3, 2√3, √7, 7/2, \\frac{7}{2})', '');
         const r = Exact.parse(v); if (!(r > 0)) { if (v !== null) ui.toast('반지름을 확인하세요'); return; }
         this.add('circleCR', ids, { r, expr: v! }); break;
       }
@@ -354,7 +454,7 @@ export class Editor {
     if (t === 'del') { const h = this.hitTest(sx, sy, { labels: true }); if (h) this.removeObj(h.o.id); return; }
     if (t === 'text') {
       const w = this.snapW(this.W(sx, sy));
-      const v = await this.ui.ask('글자 넣기', '내용 (예: 3, 2√3, x, θ, ℓ)', '');
+      const v = await this.ui.ask('글자 넣기', '내용 (예: 3, 2√3, θ · LaTeX: $\\frac{\\sqrt{3}}{2}$, \\overline{AB}=4)', '');
       if (v) { this.add('text', [], { x: w.x, y: w.y, text: v }); this.commit(); }
       return;
     }
@@ -386,8 +486,12 @@ export class Editor {
   }
   removeObj(id: string) {
     const set = this.scene.remove(id);
-    if (this.selected && set.has(this.selected)) this.selected = null;
+    this.sel = this.sel.filter(x => !set.has(x));
     this.hover = null; this.commit();
+  }
+  removeSelected() {
+    for (const id of this.sel) if (this.scene.get(id)) this.scene.remove(id);
+    this.sel = []; this.hover = null; this.commit();
   }
   addPointAt(name: string, x: number, y: number, xe?: string, ye?: string) {
     const id = this.scene.add({ type: 'point', name: name || this.scene.nextName(), data: { x, y, xe, ye } });
@@ -395,16 +499,36 @@ export class Editor {
   }
 
   /* ---------- 마우스 ---------- */
-  pointerDown(sx: number, sy: number, button: number, touch = false) {
+  pointerDown(sx: number, sy: number, button: number, touch = false, shift = false) {
     this.tol = touch ? 2.2 : 1;
     this.down = { sx, sy, moved: false };
-    if (button === 2) { this.pending = []; this.drag = null; this.emit(); return; }
     const pan: Drag = { kind: 'pan', sx, sy, ox: this.V.ox, oy: this.V.oy };
+    if (button === 2) { this.pending = []; this.drag = pan; this.emit(); return; }
     if (button === 1) { this.drag = pan; return; }
+    if (this.tool === 'rotate') {
+      this.scene.compute();
+      const plan = this.rotPlan(); if (!plan) { this.drag = pan; return; }
+      const w = this.W(sx, sy);
+      this.drag = { kind: 'rotate', plan, a0: Math.atan2(w.y - plan.c.y, w.x - plan.c.x) };
+      this.cursor = 'grabbing'; this.rotDeg = 0; this.emit(); return;
+    }
     if (this.tool !== 'move') { this.drag = { ...pan, tool: true }; return; }
     const h = this.hitTest(sx, sy, { labels: true });
-    if (!h) { this.selected = null; this.drag = pan; this.emit(); return; }
+    if (!h) {
+      const base = shift ? this.sel.slice() : [];
+      this.sel = base;
+      this.drag = { kind: 'marquee', sx, sy, x: sx, y: sy, base }; this.emit(); return;
+    }
     const o = h.o;
+    if (shift) { this.sel = this.sel.includes(o.id) ? this.sel.filter(x => x !== o.id) : [...this.sel, o.id]; this.drag = null; this.emit(); return; }
+    if (this.sel.length > 1 && this.sel.includes(o.id) && !h.label) {
+      // 여러 개를 함께 이동
+      const m = new Map<string, Obj>();
+      for (const id of this.sel) { for (const p of this.scene.freeAncestors(id)) m.set(p.id, p); const x = this.scene.get(id); if (x?.type === 'text') m.set(x.id, x); }
+      const pts = [...m.values()].map(p => ({ o: p, x: p.data.x!, y: p.data.y! }));
+      this.drag = pts.length ? { kind: 'translate', pts, w0: this.W(sx, sy) } : pan;
+      this.cursor = 'grabbing'; this.emit(); return;
+    }
     this.selected = o.id;
     if (h.label && h.label.kind !== 'text') this.drag = { kind: 'label', o, L: h.label, gx: h.label.x - sx, gy: h.label.y - sy };
     else if (o.type === 'point' || o.type === 'pointOn') this.drag = { kind: 'point', o };
@@ -424,6 +548,14 @@ export class Editor {
       if (!this.down.moved) return;
       const w = this.W(sx, sy);
       if (d.kind === 'pan') { this.autoFit = false; this.V.ox = d.ox + sx - d.sx; this.V.oy = d.oy + sy - d.sy; }
+      else if (d.kind === 'marquee') { d.x = sx; d.y = sy; this.sel = [...new Set([...d.base, ...this.inRect(d.sx, d.sy, sx, sy)])]; }
+      else if (d.kind === 'rotate') {
+        let a = (Math.atan2(w.y - d.plan.c.y, w.x - d.plan.c.x) - d.a0) * 180 / Math.PI;
+        a = ((a + 540) % 360) - 180;
+        const near = Math.round(a / 15) * 15;
+        a = Math.abs(a - near) < 2.5 ? near : Math.round(a);
+        this.rotDeg = a; this.applyRot(d.plan, a);
+      }
       else if (d.kind === 'point') {
         const o = d.o;
         if (o.type === 'point') { const p = this.snapW(w); o.data.x = p.x; o.data.y = p.y; delete o.data.xe; delete o.data.ye; }
@@ -450,6 +582,8 @@ export class Editor {
     const d = this.drag; this.drag = null;
     if (!d || !this.down) return;
     if (d.kind === 'pan' && d.tool && !this.down.moved) { void this.toolClick(sx, sy); return; }
+    if (d.kind === 'rotate') { this.rotDeg = null; this.cursor = 'grab'; if (this.down.moved) this.commit(); this.emit(); return; }
+    if (d.kind === 'marquee') { this.emit(); return; }
     if (d.kind !== 'pan' && this.down.moved) this.commit();
     if (d.kind === 'pan') this.persist();
     this.updateHover(sx, sy); this.emit();
@@ -474,12 +608,13 @@ export class Editor {
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); this.redo(); return; }
-    if (e.key === 'Escape') { if (this.pending.length) { this.pending = []; this.emit(); } else if (this.selected) this.select(null); else this.setTool('move'); return; }
-    if ((e.key === 'Delete' || e.key === 'Backspace') && this.selected) { e.preventDefault(); this.removeObj(this.selected); }
+    if ((e.ctrlKey || e.metaKey) && k === 'a') { e.preventDefault(); this.selectAll(); return; }
+    if (e.key === 'Escape') { if (this.pending.length) { this.pending = []; this.emit(); } else if (this.sel.length) this.selectMany([]); else this.setTool('move'); return; }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && this.sel.length) { e.preventDefault(); this.removeSelected(); }
   }
 
   /* ---------- 불러오기 ---------- */
-  private afterLoad() { this.selected = null; this.pending = []; this.hover = null; this.scene.compute(); this.fit(); this.commit(); }
+  private afterLoad() { this.sel = []; this.pending = []; this.hover = null; this.scene.compute(); this.fit(); this.commit(); }
   loadExample(i: number) { this.scene.clear(); EXAMPLES[i].build(makeBuilder(this.scene)); this.afterLoad(); }
   loadTriangle(s: number[], ang: Partial<Record<'A' | 'B' | 'C', AngSpec>> = {}, lab?: string[]) {
     this.scene.clear(); makeBuilder(this.scene).triangle({ a: s[0], b: s[1], c: s[2], ang, lab }); this.afterLoad();
@@ -502,9 +637,13 @@ export class Editor {
   saveJSON() { return JSON.stringify({ scene: this.scene.toJSON(), grid: this.grid }, null, 1); }
 
   /* ---------- 내보내기 ---------- */
-  exportSVG() { this.scene.compute(); return Render.exportSVG(this.scene, { s: this.V.s, grid: this.grid }); }
-  pngBlob(scale = 3): Promise<Blob | null> {
-    const ex = this.exportSVG(); if (!ex) return Promise.resolve(null);
+  async exportSVG() {
+    await Render.prepareTex(this.scene, this.texAll);
+    this.scene.compute();
+    return Render.exportSVG(this.scene, { s: this.V.s, grid: this.grid, texAll: this.texAll });
+  }
+  async pngBlob(scale = 3): Promise<Blob | null> {
+    const ex = await this.exportSVG(); if (!ex) return null;
     return new Promise((res, rej) => {
       const img = new Image();
       img.onload = () => {

@@ -1,6 +1,7 @@
 /* SVG 그리기 (화면/내보내기 공용) — 문자열로 만들어 성능과 내보내기를 함께 해결 */
 import * as G from './geom';
 import * as Exact from './exact';
+import * as Tex from './tex';
 import type { Geo, LineKind, Pt } from './types';
 import type { Scene } from './scene';
 
@@ -9,8 +10,14 @@ export interface LabelBox { id: string; kind: 'seg' | 'ang' | 'pt' | 'text'; x: 
 export type PreviewItem = { k: 'seg' | 'line' | 'ray'; a: Pt; b: Pt } | { k: 'circle'; c: Pt; r: number } | { k: 'poly'; pts: Pt[] };
 export interface BuildOpts {
   view: View; grid?: boolean; exportMode?: boolean;
-  selected?: string | null; hover?: string | null; pending?: string[];
+  /** 모든 라벨을 LaTeX 글꼴로 */
+  texAll?: boolean;
+  sel?: string[]; hover?: string | null; pending?: string[];
   preview?: PreviewItem[] | null; ghost?: Pt | null;
+  /** 끌어서 선택하는 사각형 (화면 좌표) */
+  marquee?: { x0: number; y0: number; x1: number; y1: number } | null;
+  /** 회전 중심 (세계 좌표) */
+  pivot?: Pt | null;
 }
 
 const ACC = '#2f6bff', HOV = '#7c9cff';
@@ -19,9 +26,6 @@ const f = (n: number) => (Math.round(n * 100) / 100).toString();
 const esc = (s: string) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 let lastLabels: LabelBox[] = [];
 export const getLabels = () => lastLabels;
-
-/** 라벨 텍스트 → tspan (근호 윗줄, 영문자 기울임) */
-export function rich(str: string): string { return layoutLabel(str, 16).runs.map(r => esc(r.t)).join(''); }
 
 /* 라벨 배치: 글자 조각마다 x 위치를 직접 지정하고, 근호 윗줄은 선으로 그림
    (SVG text-decoration 은 브라우저마다 위치가 달라 쓰지 않음) */
@@ -84,15 +88,68 @@ function layoutLabel(str: string, size: number): Layout {
   return L;
 }
 function textW(str: string, size: number) { return layoutLabel(str, size).width; }
-function textEl(txt: string, pos: Pt, size: number, col: string, anchor = 'middle') {
+/** 일반 글자: x0 = 왼쪽 끝, base = 기준선 */
+function plainEl(txt: string, x0: number, base: number, size: number, col: string) {
   const L = layoutLabel(txt, size);
-  const x0 = anchor === 'middle' ? pos.x - L.width / 2 : pos.x;
-  const base = pos.y + size * 0.33;               // 글자 기준선 (세로 가운데 정렬)
   const barY = base - size * 0.74;                // 근호 윗줄 높이
   const spans = L.runs.map(r => `<tspan x="${f(x0 + r.x)}"${r.it ? ' font-style="italic"' : ''}>${esc(r.t)}</tspan>`).join('');
   const bars = L.bars.map(b => `<line x1="${f(x0 + b.x1)}" y1="${f(barY)}" x2="${f(x0 + b.x2)}" y2="${f(barY)}" stroke="${col}" stroke-width="${f(Math.max(0.8, size * 0.055))}"/>`).join('');
   return `<text y="${f(base)}" font-size="${size}" font-family="${FONT}" fill="${col}">${spans}</text>${bars}`;
 }
+
+/* ---------- 라벨 (일반 글자 + LaTeX 섞어 쓰기) ---------- */
+const TEXK = 1.0;          // MathJax 글자 크기 보정
+const P_ASC = 0.8, P_DESC = 0.15;
+interface Measured { w: number; h: number; draw: (c: Pt) => string }
+type MPiece = { tex: false; s: string; w: number } | { tex: true; b: Tex.TexBox; w: number; asc: number; desc: number };
+function measure(txt: string, size: number, col: string, texAll = false): Measured {
+  let pieces = Tex.splitLabel(txt);
+  if (!pieces && texAll && txt) pieces = [{ tex: true, s: Tex.plainToTeX(txt) }];
+  if (!pieces) {
+    const w = textW(txt, size), h = size * 0.95;
+    return { w, h, draw: c => plainEl(txt, c.x - w / 2, c.y + size * 0.33, size, col) };
+  }
+  const ms: MPiece[] = pieces.map(p => {
+    if (p.tex) {
+      const b = Tex.texBox(p.s);
+      if (b && !b.error && b.vb[2] > 0) {
+        const k = size / 1000 * TEXK;
+        return { tex: true, b, w: b.vb[2] * k, asc: -b.vb[1] * k, desc: (b.vb[3] + b.vb[1]) * k };
+      }
+      return { tex: false, s: p.s, w: textW(p.s, size) };
+    }
+    return { tex: false, s: p.s, w: textW(p.s, size) };
+  });
+  // 수식과 일반 글자 사이 약간 띄움
+  const GAP = size * 0.12;
+  const gaps = ms.map((m, i) => (i > 0 && m.tex !== ms[i - 1].tex ? GAP : 0));
+  let w = gaps.reduce((a, b) => a + b, 0), asc = 0, desc = 0;
+  for (const m of ms) {
+    w += m.w;
+    asc = Math.max(asc, m.tex ? m.asc : size * P_ASC);
+    desc = Math.max(desc, m.tex ? m.desc : size * P_DESC);
+  }
+  const h = asc + desc;
+  return {
+    w, h,
+    draw: c => {
+      const base = c.y - h / 2 + asc;
+      let x = c.x - w / 2, out = '';
+      ms.forEach((m, i) => {
+        x += gaps[i];
+        if (m.tex) {
+          const [vx, vy, vw, vh] = m.b.vb, k = size / 1000 * TEXK;
+          out += `<svg x="${f(x)}" y="${f(base - m.asc)}" width="${f(vw * k)}" height="${f(vh * k)}" viewBox="${vx} ${vy} ${vw} ${vh}" overflow="visible" color="${col}" fill="${col}">${m.b.inner}</svg>`;
+        } else out += plainEl(m.s, x, base, size, col);
+        x += m.w;
+      });
+      return out;
+    },
+  };
+}
+/** 라벨 하나를 그림 (다른 모듈에서 쓰는 용도) */
+export function labelSVG(txt: string, c: Pt, size: number, col: string, texAll = false) { return measure(txt, size, col, texAll).draw(c); }
+
 export function gridStep(s: number) { const steps = [0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500]; return steps.find(t => t * s >= 24) || 1000; }
 
 type Rect = { x0: number; x1: number; y0: number; y1: number };
@@ -138,14 +195,67 @@ function grid(V: View) {
   return out;
 }
 
+/* ---------- 라벨 자동 배치 (겹침 피하기) ----------
+   라벨마다 후보 위치를 여러 개 만들고, 다른 라벨·선·원·점과 겹치는 정도 + 원래 자리에서 벗어난 정도를
+   점수로 매겨 가장 좋은 자리를 고름. 사용자가 직접 옮긴 라벨은 고정 */
+type Cand = { p: Pt; c: number };
+interface LabReq { id: string; kind: LabelBox['kind']; m: Measured; cands: Cand[]; frame?: LabelBox['frame']; fixed: boolean; order: number; pos?: Pt }
+type Box = { x0: number; y0: number; x1: number; y1: number };
+const boxAt = (p: Pt, w: number, h: number, pad = 1.5): Box => ({ x0: p.x - w / 2 - pad, y0: p.y - h / 2 - pad, x1: p.x + w / 2 + pad, y1: p.y + h / 2 + pad });
+
+interface Obstacles { segs: [Pt, Pt][]; circs: { c: Pt; r: number }[]; dots: Pt[] }
+function boxCost(b: Box, ob: Obstacles, others: Box[], V: View): number {
+  let c = 0;
+  const area = (q: Box) => (q.x1 - q.x0) * (q.y1 - q.y0);
+  for (const q of others) {
+    const ox = Math.min(b.x1, q.x1) - Math.max(b.x0, q.x0), oy = Math.min(b.y1, q.y1) - Math.max(b.y0, q.y0);
+    if (ox > 0 && oy > 0) c += 40 + 80 * (ox * oy) / Math.max(1, Math.min(area(b), area(q)));
+  }
+  const R: Rect = { x0: b.x0, x1: b.x1, y0: b.y0, y1: b.y1 };
+  for (const [a, e] of ob.segs) if (clip(a, e, 'seg', R)) c += 12;
+  for (const ci of ob.circs) {
+    const nx = Math.max(b.x0, Math.min(ci.c.x, b.x1)), ny = Math.max(b.y0, Math.min(ci.c.y, b.y1));
+    const dmin = Math.hypot(nx - ci.c.x, ny - ci.c.y);
+    const dmax = Math.max(Math.hypot(b.x0 - ci.c.x, b.y0 - ci.c.y), Math.hypot(b.x1 - ci.c.x, b.y0 - ci.c.y), Math.hypot(b.x0 - ci.c.x, b.y1 - ci.c.y), Math.hypot(b.x1 - ci.c.x, b.y1 - ci.c.y));
+    if (dmin <= ci.r && dmax >= ci.r) c += 9;
+  }
+  for (const d of ob.dots) if (d.x > b.x0 - 3 && d.x < b.x1 + 3 && d.y > b.y0 - 3 && d.y < b.y1 + 3) c += 30;
+  if (b.x0 < 2 || b.y0 < 2 || b.x1 > V.w - 2 || b.y1 > V.h - 2) c += 15;
+  return c;
+}
+function place(reqs: LabReq[], ob: Obstacles, V: View) {
+  const boxes = new Map<LabReq, Box>();
+  const fixed = reqs.filter(r => r.fixed || r.cands.length === 1);
+  for (const r of fixed) { r.pos = r.cands[0].p; boxes.set(r, boxAt(r.pos, r.m.w, r.m.h)); }
+  const free = reqs.filter(r => !fixed.includes(r)).sort((a, b) => a.order - b.order);
+  // 처음엔 하나씩 차례로, 그 다음엔 나머지가 다 놓인 상태에서 한 번 더 다듬음
+  for (let round = 0; round < 3; round++) {
+    let changed = false;
+    for (const r of free) {
+      const others = [...boxes.entries()].filter(([q]) => q !== r).map(([, b]) => b);
+      let best = r.cands[0], bc = Infinity;
+      for (const cd of r.cands) {
+        const v = cd.c + boxCost(boxAt(cd.p, r.m.w, r.m.h), ob, others, V);
+        if (v < bc - 1e-9) { bc = v; best = cd; }
+      }
+      if (r.pos !== best.p) changed = true;
+      r.pos = best.p; boxes.set(r, boxAt(r.pos, r.m.w, r.m.h));
+    }
+    if (!changed) break;
+  }
+}
+
 export function build(scene: Scene, o: BuildOpts): string {
   const labels: LabelBox[] = [];
   const V = o.view, s = V.s;
   const S = (p: Pt): Pt => ({ x: V.ox + p.x * s, y: V.oy - p.y * s });
   const R: Rect = { x0: -V.ox / s - 2, x1: (V.w - V.ox) / s + 2, y0: (V.oy - V.h) / s - 2, y1: V.oy / s + 2 };
-  const ex = !!o.exportMode;
+  const ex = !!o.exportMode, texAll = !!o.texAll;
+  const sel = new Set(o.sel || []);
   let gGrid = '', gFill = '', gHalo = '', gLine = '', gMark = '', gPt = '', gLab = '', gTop = '';
   if (o.grid) gGrid = grid(V);
+  const ob: Obstacles = { segs: [], circs: [], dots: [] };
+  const reqs: LabReq[] = [];
 
   // 연결 관계 (라벨 자동 배치용)
   const adj = new Map<string, Set<string>>();
@@ -154,27 +264,29 @@ export function build(scene: Scene, o: BuildOpts): string {
     adj.get(a)!.add(b); adj.get(b)!.add(a);
   };
   const circles: Extract<Geo, { k: 'C' }>[] = [];
-  for (const ob of scene.objs) {
-    if (!ob.g || ob.style.hidden) continue;
-    if (ob.type === 'segment' || ob.type === 'line' || ob.type === 'ray') link(ob.parents[0], ob.parents[1]);
-    else if (ob.type === 'polygon') ob.parents.forEach((p, i) => link(p, ob.parents[(i + 1) % ob.parents.length]));
-    if (ob.g.k === 'C') circles.push(ob.g);
+  for (const x of scene.objs) {
+    if (!x.g || x.style.hidden) continue;
+    if (x.type === 'segment' || x.type === 'line' || x.type === 'ray') link(x.parents[0], x.parents[1]);
+    else if (x.type === 'polygon') x.parents.forEach((p, i) => link(p, x.parents[(i + 1) % x.parents.length]));
+    if (x.g.k === 'C') circles.push(x.g);
   }
   const ptS = (id: string) => { const x = scene.get(id); return x && x.g && x.g.k === 'P' && !x.style.hidden ? S(x.g) : null; };
+  let order = 0;
 
-  for (const ob of scene.objs) {
-    const g = ob.g; if (!g || ob.style.hidden) continue;
-    const sty = ob.style, col = sty.color || '#111', w = sty.w || 1.5;
+  for (const obj of scene.objs) {
+    const g = obj.g; if (!g || obj.style.hidden) continue;
+    const sty = obj.style, col = sty.color || '#111', w = sty.w || 1.5;
     const dash = sty.dash ? ' stroke-dasharray="6 4"' : '';
-    const hl = ex ? null : (o.selected === ob.id || (o.pending || []).includes(ob.id)) ? ACC : (o.hover === ob.id ? HOV : null);
+    const hl = ex ? null : (sel.has(obj.id) || (o.pending || []).includes(obj.id)) ? ACC : (o.hover === obj.id ? HOV : null);
 
     if (g.k === 'L') {
       let a = S(g.a), b = S(g.b);
       if (g.sub !== 'seg') { const c = clip(g.a, g.b, g.sub, R); if (!c) continue; a = S(c[0]); b = S(c[1]); }
+      ob.segs.push([a, b]);
       const ln = `x1="${f(a.x)}" y1="${f(a.y)}" x2="${f(b.x)}" y2="${f(b.y)}"`;
       if (hl) gHalo += `<line ${ln} stroke="${hl}" stroke-width="${w + 7}" stroke-opacity=".3" stroke-linecap="round"/>`;
       gLine += `<line ${ln} stroke="${col}" stroke-width="${w}"${dash} stroke-linecap="round"/>`;
-      if (ob.type === 'segment') {
+      if (obj.type === 'segment') {
         const A = S(g.a), B = S(g.b), m = G.mid(A, B), e = G.unit(G.sub(B, A)) || { x: 1, y: 0 }, n = { x: -e.y, y: e.x };
         if (sty.ticks) for (let i = 0; i < sty.ticks; i++) {
           const off = (i - (sty.ticks - 1) / 2) * 4.5, c = G.add(m, G.mul(e, off));
@@ -183,25 +295,31 @@ export function build(scene: Scene, o: BuildOpts): string {
         const mode = sty.labelMode || 'none';
         const txt = mode === 'auto' ? Exact.fmt(G.dist(g.a, g.b)) : mode === 'text' ? (sty.text || '') : '';
         if (txt) {
-          const size = sty.fs || 16, tw = textW(txt, size), th = size * 0.95;
-          let pos: Pt;
-          if (sty.lo && sty.lo.u !== undefined) pos = { x: m.x + e.x * sty.lo.u + n.x * sty.lo.v!, y: m.y + e.y * sty.lo.u + n.y * sty.lo.v! };
-          else {
-            const nb = new Set([...(adj.get(ob.parents[0]) || []), ...(adj.get(ob.parents[1]) || [])]);
-            nb.delete(ob.parents[0]); nb.delete(ob.parents[1]);
+          const M = measure(txt, sty.fs || 16, col, texAll), tw = M.w, th = M.h;
+          const frame = { o: m, e, n };
+          if (sty.lo && sty.lo.u !== undefined) {
+            reqs.push({ id: obj.id, kind: 'seg', m: M, frame, fixed: true, order: 0, cands: [{ p: { x: m.x + e.x * sty.lo.u + n.x * sty.lo.v!, y: m.y + e.y * sty.lo.u + n.y * sty.lo.v! }, c: 0 }] });
+          } else {
+            const nb = new Set([...(adj.get(obj.parents[0]) || []), ...(adj.get(obj.parents[1]) || [])]);
+            nb.delete(obj.parents[0]); nb.delete(obj.parents[1]);
             let cx = 0, cy = 0, cnt = 0;
             for (const id of nb) { const p = ptS(id); if (p) { cx += p.x; cy += p.y; cnt++; } }
             let side = n.y < 0 ? 1 : -1;
             if (cnt) { const dd = n.x * (cx / cnt - m.x) + n.y * (cy / cnt - m.y); if (Math.abs(dd) > 1) side = dd > 0 ? -1 : 1; }
-            const off = 6 + Math.abs(n.x) * tw / 2 + Math.abs(n.y) * th / 2;
-            pos = { x: m.x + n.x * side * off, y: m.y + n.y * side * off };
+            const len = G.dist(A, B), base = 6 + Math.abs(n.x) * tw / 2 + Math.abs(n.y) * th / 2;
+            const along = Math.max(0, len / 2 - Math.abs(e.x) * tw / 2 - Math.abs(e.y) * th / 2 - 4);
+            const cands: Cand[] = [];
+            for (const sd of [side, -side]) for (const t of [0, 0.22, -0.22, 0.42, -0.42]) for (const extra of [0, 8]) {
+              const u = Math.max(-along, Math.min(along, t * len)), off = base + extra;
+              cands.push({ p: { x: m.x + e.x * u + n.x * sd * off, y: m.y + e.y * u + n.y * sd * off }, c: (sd === side ? 0 : 4) + Math.abs(t) * 9 + (extra ? 3 : 0) });
+            }
+            reqs.push({ id: obj.id, kind: 'seg', m: M, frame, fixed: false, order: 2000 + order++, cands });
           }
-          gLab += textEl(txt, pos, size, col);
-          labels.push({ id: ob.id, kind: 'seg', x: pos.x, y: pos.y, w: tw, h: th, frame: { o: m, e, n } });
         }
       }
     } else if (g.k === 'C') {
       const c = S(g.c), r = g.r * s, cc = `cx="${f(c.x)}" cy="${f(c.y)}" r="${f(r)}"`;
+      ob.circs.push({ c, r });
       if (hl) gHalo += `<circle ${cc} fill="none" stroke="${hl}" stroke-width="${w + 7}" stroke-opacity=".3"/>`;
       gLine += `<circle ${cc} fill="none" stroke="${col}" stroke-width="${w}"${dash}/>`;
     } else if (g.k === 'A') {
@@ -214,12 +332,18 @@ export function build(scene: Scene, o: BuildOpts): string {
       if (right) {
         const k = Math.min(r * 0.62, 11), a1 = G.add(v, G.mul(u, k)), a3 = G.add(v, G.mul(wv, k)), a2 = G.add(a1, G.mul(wv, k));
         path = `M${f(a1.x)} ${f(a1.y)}L${f(a2.x)} ${f(a2.y)}L${f(a3.x)} ${f(a3.y)}`;
+        ob.segs.push([a1, a2], [a2, a3]);
       } else {
         const nArc = sty.arcs || 1;
         for (let i = 0; i < nArc; i++) {
           const rr = r + i * 3.5, s1 = G.add(v, G.mul(u, rr)), s2 = G.add(v, G.mul(wv, rr));
           path += `M${f(s1.x)} ${f(s1.y)}A${f(rr)} ${f(rr)} 0 0 ${sweep} ${f(s2.x)} ${f(s2.y)}`;
         }
+        // 호를 짧은 선분 몇 개로 근사해서 장애물로
+        const a0 = Math.atan2(u.y, u.x), da = Math.atan2(G.cross(u, wv), G.dot(u, wv));
+        const rr = r + (nArc - 1) * 3.5;
+        let prev = G.add(v, G.mul(u, rr));
+        for (let i = 1; i <= 6; i++) { const t = a0 + da * i / 6, cur = { x: v.x + rr * Math.cos(t), y: v.y + rr * Math.sin(t) }; ob.segs.push([prev, cur]); prev = cur; }
       }
       if (sty.fill) {
         const s1 = G.add(v, G.mul(u, r)), s2 = G.add(v, G.mul(wv, r));
@@ -231,12 +355,19 @@ export function build(scene: Scene, o: BuildOpts): string {
       const txt = mode === 'auto' ? (right ? '' : Exact.degLabel(g.deg)) : mode === 'text' ? (sty.text || '') : '';
       if (txt) {
         const bis = G.unit(G.add(u, wv)) || G.perp(u), nb = G.perp(bis);
-        const size = sty.fs || 15, tw = textW(txt, size), th = size * 0.95;
-        let pos: Pt;
-        if (sty.lo && sty.lo.u !== undefined) pos = { x: v.x + bis.x * sty.lo.u + nb.x * sty.lo.v!, y: v.y + bis.y * sty.lo.u + nb.y * sty.lo.v! };
-        else pos = G.add(v, G.mul(bis, r + 5 + Math.abs(bis.x) * tw / 2 + Math.abs(bis.y) * th / 2));
-        gLab += textEl(txt, pos, size, col);
-        labels.push({ id: ob.id, kind: 'ang', x: pos.x, y: pos.y, w: tw, h: th, frame: { o: v, e: bis, n: nb } });
+        const M = measure(txt, sty.fs || 15, col, texAll), tw = M.w, th = M.h;
+        const frame = { o: v, e: bis, n: nb };
+        if (sty.lo && sty.lo.u !== undefined) {
+          reqs.push({ id: obj.id, kind: 'ang', m: M, frame, fixed: true, order: 0, cands: [{ p: { x: v.x + bis.x * sty.lo.u + nb.x * sty.lo.v!, y: v.y + bis.y * sty.lo.u + nb.y * sty.lo.v! }, c: 0 }] });
+        } else {
+          const half = Math.acos(Math.max(-1, Math.min(1, G.dot(u, wv)))) / 2;
+          const cands: Cand[] = [];
+          for (const k of [0, 0.35, -0.35, 0.65, -0.65]) for (const extra of [0, 9, 18]) {
+            const d = G.rot(bis, k * half), rad = r + 5 + extra + Math.abs(d.x) * tw / 2 + Math.abs(d.y) * th / 2;
+            cands.push({ p: G.add(v, G.mul(d, rad)), c: Math.abs(k) * 5 + extra / 3 });
+          }
+          reqs.push({ id: obj.id, kind: 'ang', m: M, frame, fixed: false, order: 1000 + order++, cands });
+        }
       }
     } else if (g.k === 'G') {
       const pts = g.pts.map(S).map(p => f(p.x) + ',' + f(p.y)).join(' ');
@@ -244,31 +375,44 @@ export function build(scene: Scene, o: BuildOpts): string {
       if (fo > 0) gFill += `<polygon points="${pts}" fill="${typeof sty.fill === 'string' ? sty.fill : '#000'}" fill-opacity="${fo}" stroke="none"/>`;
       if (hl) gHalo += `<polygon points="${pts}" fill="${hl}" fill-opacity=".12" stroke="${hl}" stroke-width="5" stroke-opacity=".3"/>`;
     } else if (g.k === 'T') {
-      const p = S(g), size = sty.fs || 16, txt = ob.data.text || '', tw = textW(txt, size);
-      gLab += textEl(txt, p, size, col, 'start');
-      if (hl) gHalo += `<rect x="${f(p.x - 3)}" y="${f(p.y - size * 0.6)}" width="${f(tw + 6)}" height="${f(size * 1.2)}" fill="${hl}" fill-opacity=".2" rx="3"/>`;
-      labels.push({ id: ob.id, kind: 'text', x: p.x + tw / 2, y: p.y, w: tw, h: size });
+      const p = S(g), size = sty.fs || 16, M = measure(obj.data.text || '', size, col, texAll);
+      const c = { x: p.x + M.w / 2, y: p.y };
+      if (hl) gHalo += `<rect x="${f(p.x - 3)}" y="${f(p.y - M.h / 2 - 2)}" width="${f(M.w + 6)}" height="${f(M.h + 4)}" fill="${hl}" fill-opacity=".2" rx="3"/>`;
+      reqs.push({ id: obj.id, kind: 'text', m: M, fixed: true, order: 0, cands: [{ p: c, c: 0 }] });
     } else if (g.k === 'P') {
       const p = S(g), rad = sty.pr || 2.8;
+      ob.dots.push(p);
       if (hl) gPt += `<circle cx="${f(p.x)}" cy="${f(p.y)}" r="7.5" fill="${hl}" fill-opacity=".35"/>`;
       gPt += `<circle cx="${f(p.x)}" cy="${f(p.y)}" r="${rad}" fill="${col}"/>`;
-      if (ob.name && sty.showLabel !== false) {
-        const size = sty.fs || 17, tw = textW(ob.name, size), th = size * 0.95;
-        let pos: Pt;
-        if (sty.lo && sty.lo.dx !== undefined) pos = { x: p.x + sty.lo.dx, y: p.y + sty.lo.dy! };
-        else {
+      if (obj.name && sty.showLabel !== false) {
+        const M = measure(obj.name, sty.fs || 17, col, texAll), tw = M.w, th = M.h;
+        if (sty.lo && sty.lo.dx !== undefined) {
+          reqs.push({ id: obj.id, kind: 'pt', m: M, fixed: true, order: 0, cands: [{ p: { x: p.x + sty.lo.dx, y: p.y + sty.lo.dy! }, c: 0 }] });
+        } else {
           let sx = 0, sy = 0;
-          for (const id of adj.get(ob.id) || []) { const q = ptS(id); if (!q) continue; const u = G.unit(G.sub(q, p)); if (u) { sx += u.x; sy += u.y; } }
+          for (const id of adj.get(obj.id) || []) { const q = ptS(id); if (!q) continue; const u = G.unit(G.sub(q, p)); if (u) { sx += u.x; sy += u.y; } }
           for (const c of circles) {
             if (Math.abs(G.dist(c.c, g) - c.r) < 1e-7 * Math.max(1, c.r)) { const u = G.unit(G.sub(S(c.c), p)); if (u) { sx += u.x * 1.2; sy += u.y * 1.2; } }
           }
-          const dir = Math.hypot(sx, sy) > 0.25 ? G.unit({ x: -sx, y: -sy })! : { x: 0.6, y: -0.8 };
-          pos = G.add(p, G.mul(dir, 7 + Math.abs(dir.x) * tw / 2 + Math.abs(dir.y) * th / 2));
+          const pref = Math.hypot(sx, sy) > 0.25 ? G.unit({ x: -sx, y: -sy })! : { x: 0.6, y: -0.8 };
+          const a0 = Math.atan2(pref.y, pref.x), cands: Cand[] = [];
+          for (let i = 0; i < 16; i++) {
+            const da = (i % 2 ? 1 : -1) * Math.ceil(i / 2) * Math.PI / 8, d = { x: Math.cos(a0 + da), y: Math.sin(a0 + da) };
+            for (const extra of [0, 7]) {
+              cands.push({ p: G.add(p, G.mul(d, 7 + extra + Math.abs(d.x) * tw / 2 + Math.abs(d.y) * th / 2)), c: Math.abs(da) / Math.PI * 7 + (extra ? 4 : 0) });
+            }
+          }
+          reqs.push({ id: obj.id, kind: 'pt', m: M, fixed: false, order: order++, cands });
         }
-        gLab += textEl(ob.name, pos, size, col);
-        labels.push({ id: ob.id, kind: 'pt', x: pos.x, y: pos.y, w: tw, h: th });
       }
     }
+  }
+
+  place(reqs, ob, V);
+  for (const r of reqs) {
+    const p = r.pos!;
+    gLab += r.m.draw(p);
+    labels.push({ id: r.id, kind: r.kind, x: p.x, y: p.y, w: r.m.w, h: r.m.h, frame: r.frame });
   }
 
   // 작도 미리보기
@@ -283,6 +427,14 @@ export function build(scene: Scene, o: BuildOpts): string {
     else if (it.k === 'poly') gTop += `<polyline points="${it.pts.map(S).map(p => f(p.x) + ',' + f(p.y)).join(' ')}" ${st}/>`;
   }
   if (!ex && o.ghost) { const p = S(o.ghost); gTop += `<circle cx="${f(p.x)}" cy="${f(p.y)}" r="5" fill="${ACC}" fill-opacity=".25" stroke="${ACC}" stroke-width="1.2"/>`; }
+  if (!ex && o.marquee) {
+    const m = o.marquee, x = Math.min(m.x0, m.x1), y = Math.min(m.y0, m.y1);
+    gTop += `<rect x="${f(x)}" y="${f(y)}" width="${f(Math.abs(m.x1 - m.x0))}" height="${f(Math.abs(m.y1 - m.y0))}" fill="${ACC}" fill-opacity=".08" stroke="${ACC}" stroke-width="1" stroke-dasharray="4 3"/>`;
+  }
+  if (!ex && o.pivot) {
+    const p = S(o.pivot);
+    gTop += `<circle cx="${f(p.x)}" cy="${f(p.y)}" r="6" fill="none" stroke="${ACC}" stroke-width="1.5"/><path d="M${f(p.x - 10)} ${f(p.y)}h20M${f(p.x)} ${f(p.y - 10)}v20" stroke="${ACC}" stroke-width="1.2"/>`;
+  }
 
   if (!ex) lastLabels = labels;
   return `<g>${gGrid}</g><g>${gFill}</g><g>${gHalo}</g><g>${gLine}</g><g>${gMark}</g><g>${gPt}</g><g>${gLab}</g><g>${gTop}</g>`;
@@ -301,11 +453,17 @@ export function bbox(scene: Scene) {
   return isFinite(x0) ? { x0, y0, x1, y1 } : null;
 }
 
-export function exportSVG(scene: Scene, opts: { s: number; grid: boolean; transparent?: boolean }) {
+/** 라벨이 쓰는 LaTeX 를 미리 불러옴 (내보내기 전에) */
+export async function prepareTex(scene: Scene, texAll: boolean) {
+  const need = texAll || scene.objs.some(o => [o.name, o.style.text, o.data.text].some(t => t && Tex.hasTex(t)));
+  if (need) await Tex.loadTex();
+}
+
+export function exportSVG(scene: Scene, opts: { s: number; grid: boolean; transparent?: boolean; texAll?: boolean }) {
   const bb = bbox(scene); if (!bb) return null;
   const m = 36, s = opts.s;
   const V: View = { s, ox: -bb.x0 * s + m, oy: bb.y1 * s + m, w: (bb.x1 - bb.x0) * s + 2 * m, h: (bb.y1 - bb.y0) * s + 2 * m };
-  const inner = build(scene, { view: V, grid: opts.grid, exportMode: true });
+  const inner = build(scene, { view: V, grid: opts.grid, exportMode: true, texAll: opts.texAll });
   const W = Math.ceil(V.w), H = Math.ceil(V.h);
   const bg = opts.transparent ? '' : '<rect width="100%" height="100%" fill="#ffffff"/>';
   return { w: W, h: H, svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${bg}${inner}</svg>` };

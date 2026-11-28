@@ -157,11 +157,54 @@ export function deg(x: number | null | undefined): string {
 export const degLabel = (x: number) => deg(x).replace('≈', '');
 export const isSpecialDeg = (x: number) => Math.abs(x / 15 - Math.round(x / 15)) < 1e-7 || Math.abs(x / 18 - Math.round(x / 18)) < 1e-7;
 
-/** 수식 파서: 2√3, √(13+4√3), 3/2, 2sqrt3, sin30, pi … */
+/** LaTeX 입력 → 계산식: \frac{a}{b}, \sqrt{x}, \sqrt[n]{x}, \cdot, \pi, ^\circ … */
+export function latexToExpr(src: string): string {
+  let s = src.replace(/\$/g, '').replace(/\\left|\\right|\\displaystyle|\\[,;:!]|\\quad/g, '');
+  s = s.replace(/\^\s*\{?\s*\\circ\s*\}?/g, '').replace(/\\degree/g, '');
+  s = s.replace(/\\(cdot|times)/g, '*').replace(/\\div/g, '/').replace(/\\pi/g, 'pi');
+  s = s.replace(/\\(sin|cos|tan)/g, '$1').replace(/\\sqrt\s*(?![\s{[])(\d|\w)/g, '\\sqrt{$1}');
+  // 중괄호 하나 읽기
+  const group = (i: number): [string, number] => {
+    while (s[i] === ' ') i++;
+    if (s[i] !== '{') return [s[i] ?? '', i + 1];
+    let d = 0, j = i;
+    for (; j < s.length; j++) { if (s[j] === '{') d++; else if (s[j] === '}') { d--; if (d === 0) break; } }
+    return [s.slice(i + 1, j), j + 1];
+  };
+  const conv = (str: string): string => {
+    const save = s; s = str;
+    let out = '', i = 0;
+    while (i < s.length) {
+      const m = /^\\([dt]?frac|sqrt)/.exec(s.slice(i));
+      if (m) {
+        i += m[0].length;
+        if (m[1] === 'sqrt') {
+          let n = '';
+          while (s[i] === ' ') i++;
+          if (s[i] === '[') { const j = s.indexOf(']', i); n = s.slice(i + 1, j); i = j + 1; }
+          const [a, j] = group(i); i = j;
+          out += n ? `((${conv(a)})^(1/(${conv(n)})))` : `√(${conv(a)})`;
+        } else {
+          const [a, j] = group(i); const [b, k] = group(j); i = k;
+          out += `((${conv(a)})/(${conv(b)}))`;
+        }
+        continue;
+      }
+      out += s[i] === '{' ? '(' : s[i] === '}' ? ')' : s[i];
+      i++;
+    }
+    s = save;
+    return out;
+  };
+  return conv(s);
+}
+
+/** 수식 파서: 2√3, √(13+4√3), 3/2, 2sqrt3, sin30, pi, \frac{\sqrt3}{2} … */
 export function parse(str: string | number | null | undefined): number {
   if (typeof str === 'number') return str;
   let s = String(str ?? '').trim();
   if (!s) return NaN;
+  if (/[\\{}$]/.test(s)) s = latexToExpr(s);
   s = s.replace(/[−–]/g, '-').replace(/×/g, '*').replace(/÷/g, '/').replace(/°/g, '').replace(/루트/g, '√');
   type Tok = { t: string; v?: number | string };
   const toks: Tok[] = [];

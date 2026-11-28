@@ -6,6 +6,7 @@ import { GeneratorTab } from './components/GeneratorTab';
 import { SolverTab, type SvInputs } from './components/SolverTab';
 import { MeasureTab } from './components/MeasureTab';
 import { download, useEditor } from './components/common';
+import * as Exact from './lib/exact';
 
 type Tab = 'examples' | 'gen' | 'solve' | 'measure';
 type AskState = { title: string; label: string; value: string; resolve: (v: string | null) => void } | null;
@@ -15,7 +16,7 @@ const restored = editor.restore();
 let firstOpen: number | null = null;
 if (!restored) { editor.loadExample(0); firstOpen = 0; }
 
-function TopBar() {
+function TopBar({ side, toggleSide }: { side: boolean; toggleSide: () => void }) {
   const ed = useEditor();
   const fileRef = useRef<HTMLInputElement>(null);
   const toast = ed.ui.toast;
@@ -23,6 +24,9 @@ function TopBar() {
   const png = async () => { const b = await ed.pngBlob(); if (!b) toast('그릴 것이 없습니다'); return b; };
   return (
     <header className="topbar">
+      <button className={'icon-btn ham' + (side ? ' on' : '')} title={side ? '옆 패널 숨기기' : '옆 패널 보이기'} aria-label="옆 패널 열고 닫기" onClick={toggleSide}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+      </button>
       <div className="brand"><span className="logo">△</span><b>도형 설계 도구</b><small>사인·코사인법칙 특수 상황 · 작도</small></div>
       <div className="top-actions">
         <label className="switch"><input type="checkbox" checked={ed.grid} onChange={e => ed.setGrid(e.target.checked)} /><span className="sl" /><span className="long">좌표평면</span><span className="short">좌표</span></label>
@@ -34,6 +38,15 @@ function TopBar() {
         {menu && <div className="menu-backdrop" onClick={() => setMenu(false)} />}
         <div className={'top-extra' + (menu ? ' open' : '')} onClick={() => setMenu(false)}>
         <button title="그림 전체가 보이게" onClick={() => ed.fit()}>화면 맞춤</button>
+        <button title="각도를 입력해서 그림 전체(또는 선택한 것)를 회전" onClick={async () => {
+          const v = await ed.ui.ask('회전', '회전할 각도 (°, 반시계 방향 +, 예: 30, -45, 90)', '15');
+          if (v === null) return;
+          const d = Exact.parse(v); if (!isFinite(d)) { toast('각도를 확인하세요'); return; }
+          if (ed.rotateBy(d)) toast(`${ed.sel.length ? '선택한 것을' : '그림 전체를'} ${Exact.dec(d, 2)}° 회전했습니다`);
+        }}>회전…</button>
+        <label className="menu-ck" title="모든 점 이름·길이·각도를 LaTeX(수식) 글꼴로 표시" onClick={e => e.stopPropagation()}>
+          <input type="checkbox" checked={ed.texAll} onChange={e => ed.setTexAll(e.target.checked)} />LaTeX 글꼴
+        </label>
         <button onClick={() => { ed.clearAll(); toast('새 그림 (Ctrl+Z 로 되돌리기)'); }}>새 그림</button>
         <span className="sep" />
         <button title="PNG 이미지를 클립보드로 (한글에 바로 붙여넣기)" onClick={async () => {
@@ -41,7 +54,7 @@ function TopBar() {
           catch { toast('이 브라우저에서는 복사가 막혀 있습니다. PNG 저장을 사용하세요.'); }
         }}>이미지 복사</button>
         <button onClick={async () => { const b = await png(); if (b) download('도형.png', b); }}>PNG</button>
-        <button onClick={() => { const ex = ed.exportSVG(); if (!ex) return toast('그릴 것이 없습니다'); download('도형.svg', new Blob([ex.svg], { type: 'image/svg+xml' })); }}>SVG</button>
+        <button onClick={async () => { const ex = await ed.exportSVG(); if (!ex) return toast('그릴 것이 없습니다'); download('도형.svg', new Blob([ex.svg], { type: 'image/svg+xml' })); }}>SVG</button>
         <span className="sep" />
         <button title="작업 파일(.json) 저장" onClick={() => download('도형.json', new Blob([ed.saveJSON()], { type: 'application/json' }))}>저장</button>
         <button title="작업 파일 열기" onClick={() => fileRef.current?.click()}>열기</button>
@@ -78,6 +91,9 @@ export default function App() {
   const TABS: [Tab, string][] = [['examples', '예시'], ['gen', '상황 생성기'], ['solve', '삼각형 풀이'], ['measure', '측정']];
   // 모바일: 패널은 아래에서 올라오는 시트. 닫으면 그림만 크게
   const [sheet, setSheet] = useState(false);
+  // 데스크톱: 햄버거 버튼으로 옆 패널 숨기기 (상태 기억)
+  const [side, setSide] = useState(() => localStorage.getItem('diagram-tool-side') !== '0');
+  const toggleSide = () => setSide(v => { localStorage.setItem('diagram-tool-side', v ? '0' : '1'); return !v; });
   const [tall, setTall] = useState(false);
   const MNAV: [Tab | 'canvas', string, string][] = [
     ['canvas', '그림', '<path d="M4 19 12 5l8 14z"/>'],
@@ -94,8 +110,8 @@ export default function App() {
 
   return (
     <>
-      <TopBar />
-      <div className="main">
+      <TopBar side={side} toggleSide={toggleSide} />
+      <div className={'main' + (side ? '' : ' side-off')}>
         <aside className={'sidebar' + (sheet ? ' open' : '') + (tall ? ' tall' : '')}>
           <button className="sheet-handle" aria-label="패널 크기 바꾸기" onClick={() => setTall(!tall)}><span /></button>
           <nav className="tabs">

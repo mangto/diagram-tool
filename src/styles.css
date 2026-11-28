@@ -180,6 +180,16 @@ body { height: 100vh; height: 100dvh; touch-action: manipulation; -webkit-tap-hi
 .switch .short, .more-btn, .mnav, .sheet-handle, .menu-backdrop { display: none; }
 .top-extra { display: contents; }
 .top-actions { position: relative; }
+/* 햄버거: 옆 패널 숨기기 */
+.topbar { justify-content: flex-start; }
+.topbar .brand { margin-right: auto; }
+.ham { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 32px; padding: 0; }
+.ham svg { width: 18px; height: 18px; }
+.ham.on { color: var(--acc); }
+.main.side-off .sidebar { display: none; }
+.menu-ck { display: inline-flex; align-items: center; gap: 5px; padding: 0 6px; cursor: pointer; user-select: none; white-space: nowrap; }
+.menu-ck input { margin: 0; }
+.info code { background: #eef1f6; padding: 0 3px; border-radius: 3px; font-size: 12px; }
 .results { overflow-x: auto; }
 
 /* ---------- 모바일 (폭 820px 이하) ---------- */
@@ -204,6 +214,9 @@ body { height: 100vh; height: 100dvh; touch-action: manipulation; -webkit-tap-hi
   }
   .top-extra.open button { border: none; text-align: left; padding: 10px 12px; font-size: 15px; }
   .top-extra.open .sep { display: none; }
+  .top-extra.open .menu-ck { padding: 10px 12px; font-size: 15px; }
+  .ham { display: none; }
+  .main.side-off .sidebar { display: flex; }
   .menu-backdrop { display: block; position: fixed; inset: 0; z-index: 44; }
 
   .main { flex-direction: column; }
